@@ -140,6 +140,7 @@ class DriverTests(unittest.TestCase):
         h.cli.side_effect = lambda *args, **kwargs: events.append(args[:3])
         with tempfile.TemporaryDirectory() as directory, \
                 patch('build_network.configure_native'), patch('recovery.init_identity', return_value={'boot': 'one'}), \
+                patch.object(fw, 'ensure_stock_inactive_ufw') as stock_ufw, \
                 patch.object(fw, 'status'), patch.object(fw, 'peer'), patch.object(fw, 'wait_http'), \
                 patch.object(fw, 'UNITS', Path(directory)), patch.object(fw, 'checks') as checks, \
                 patch.object(fw, 'root', return_value=SimpleNamespace(stdout=b'host\nnone\n')) as root:
@@ -150,10 +151,30 @@ class DriverTests(unittest.TestCase):
             self.assertIn('RUN python', dockerfile)
             self.assertIn('https://pypi.org/simple/pip/', dockerfile)
             self.assertIn('--firewall=false', h.cli.call_args_list[0].args)
+        stock_ufw.assert_called_once_with(h)
         self.assertLess(events.index(('server', 'firewall', 'enable')),
                         events.index(('deploy', '--server', 'local')))
         self.assertEqual(checks.call_count, 2)
         root.assert_any_call(h, 'systemctl', 'restart', 'docker', timeout=120)
+
+    def test_stock_inactive_ufw_requires_disabled_conf_and_enabled_unit(self):
+        h = self.harness()
+        h.command.side_effect = [
+            SimpleNamespace(stdout=b''),
+            SimpleNamespace(stdout=b'enabled\n'),
+            SimpleNamespace(stdout=b''),
+            SimpleNamespace(stdout=b'active\n'),
+            SimpleNamespace(stdout=b'Status: inactive\n'),
+        ]
+        with patch.object(fw, 'Path') as path:
+            path.return_value.read_text.return_value = '# stock\nENABLED=no\nLOGLEVEL=low\n'
+            fw.ensure_stock_inactive_ufw(h)
+        self.assertIn('ufw', h.command.call_args_list[0].args[0])
+        self.assertEqual(h.command.call_args_list[2].args[0], ['systemctl', 'start', 'ufw.service'])
+        h.command.side_effect = [SimpleNamespace(stdout=b'')]
+        with patch.object(fw, 'Path') as path, self.assertRaisesRegex(AssertionError, 'ufw.conf'):
+            path.return_value.read_text.return_value = 'ENABLED=yes\n'
+            fw.ensure_stock_inactive_ufw(h)
 
     def test_rollback_never_confirms_and_waits_for_real_timer(self):
         h = self.harness()

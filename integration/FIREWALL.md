@@ -14,7 +14,9 @@ not skipped and no Docker/firewall configuration is rewritten to bypass
 unsupported-baseline checks. Use `--keep-on-failure` only when deliberately
 retaining the owned guest for diagnosis.
 
-The prepare phase bootstraps with `--firewall=false`, proves an external host
+The prepare phase installs Ubuntu's stock disabled `ufw` package (`ENABLED=no`
+with `ufw.service` enabled and active, keeping `nft` absent so `libnftables`
+inspection stays exercised), bootstraps with `--firewall=false`, proves an external host
 listener reachable, enables and confirms through the CLI, then checks fresh SSH
 and actual inbound filtering. A new Vamos application bridge and a real
 Dockerfile build are created **after** enable. Public Docker TCP and UDP mappings

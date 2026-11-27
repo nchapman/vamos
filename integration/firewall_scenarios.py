@@ -181,11 +181,31 @@ def checks(h, p, state):
     require(b'Directory listing' in response, 'external Caddy HTTPS did not reach app')
 
 
+def ensure_stock_inactive_ufw(h):
+    # Real Ubuntu Server installs ship ufw disabled (ENABLED=no) with
+    # ufw.service enabled and active (exited) after boot. Install stock ufw and
+    # start its oneshot unit without enabling ufw policy so admission and
+    # post-restart checks exercise that baseline while leaving the nft CLI
+    # absent for libnftables inspection coverage.
+    root(h, 'env', 'DEBIAN_FRONTEND=noninteractive', 'apt-get', 'install',
+         '-y', '-qq', '--no-install-recommends', 'ufw', timeout=180)
+    ufw_conf = Path('/etc/ufw/ufw.conf').read_text()
+    require('\nENABLED=no\n' in '\n' + ufw_conf + '\n', f'unexpected stock ufw.conf: {ufw_conf}')
+    require(root(h, 'systemctl', 'is-enabled', 'ufw.service').stdout.strip() == b'enabled',
+            'stock ufw.service was not enabled')
+    root(h, 'systemctl', 'start', 'ufw.service')
+    require(root(h, 'systemctl', 'is-active', 'ufw.service').stdout.strip() == b'active',
+            'stock ufw.service was not active')
+    require(b'Status: inactive' in root(h, 'ufw', 'status').stdout,
+            'stock ufw reported active policy')
+
+
 def prepare(h):
     owned(h)
     from build_network import configure_native
     from recovery import init_identity
     configure_native(h)
+    ensure_stock_inactive_ufw(h)
     h.cli('server', 'add', '--yes', '--firewall=false', '--domain', 'vamos.localhost',
           'local', 'root@127.0.0.1')
     status(h, False)
@@ -287,6 +307,8 @@ def verify_restart(h):
     state = json.loads((h.artifacts / CHECKPOINT).read_text())
     require(state['init'] != init_identity(), 'machine was not restarted')
     root(h, 'systemctl', 'is-system-running', '--wait', check=False, timeout=120)
+    require(root(h, 'systemctl', 'is-active', 'ufw.service').stdout.strip() == b'active',
+            'stock ufw.service was not active after restart')
     with peer(h) as p:
         checks(h, p, state)
         # An unreferenced administrator chain added AFTER enable must survive
@@ -317,8 +339,8 @@ def verify_restart(h):
     h.cli('destroy', '--server', 'local', '--yes', cwd=h.work / state['app'])
     (h.artifacts / 'firewall-summary.json').write_text(json.dumps({
         'passed': True, 'packet_path': 'IPv4/IPv6 namespace/veth ingress (IPv4 container publishing)',
-        'completed': ['fresh SSH', 'host deny', 'Caddy HTTP/HTTPS', 'public TCP/UDP',
-                      'loopback upstream private', 'direct container deny',
+        'completed': ['fresh SSH', 'stock disabled ufw', 'host deny', 'Caddy HTTP/HTTPS',
+                      'public TCP/UDP', 'loopback upstream private', 'direct container deny',
                       'post-enable bridge', 'build HTTPS egress', 'Docker restart',
                       'machine restart', 'disable preserves unrelated chains', 'unconfirmed timer rollback'],
         'limitations': ['QUIC application traffic not exercised',
