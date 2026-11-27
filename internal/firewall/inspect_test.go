@@ -251,3 +251,184 @@ func TestNFTLibraryFallbackOnlyForMissingCLI(t *testing.T) {
 		t.Fatal("failed open")
 	}
 }
+
+func TestMultiAdapterBareMetalUplinkAdmission(t *testing.T) {
+	t.Run("bare metal with unused NICs and link-local BMC gadget admitted", func(t *testing.T) {
+		h := fixture(t)
+		original := h.m.Run
+		h.m.Run = func(ctx context.Context, name string, args []string) (process.Result, error) {
+			if name == "ip" && strings.Join(args, " ") == "-j -d link show" {
+				return process.Result{Stdout: []byte(`[
+					{"ifname":"lo"},
+					{"ifname":"enxbe3af2b6059f"},
+					{"ifname":"eno1"},
+					{"ifname":"eno2"},
+					{"ifname":"enp1s0f0"},
+					{"ifname":"enp1s0f1"},
+					{"ifname":"br-aaaaaaaaaaaa","linkinfo":{"info_kind":"bridge"}}
+				]`)}, nil
+			}
+			if name == "ip" && strings.Join(args, " ") == "-j addr show" {
+				return process.Result{Stdout: []byte(`[
+					{"ifname":"lo","addr_info":[{"family":"inet","local":"127.0.0.1","scope":"host"},{"family":"inet6","local":"::1","scope":"host"}]},
+					{"ifname":"enxbe3af2b6059f","addr_info":[{"family":"inet","local":"169.254.3.1","scope":"global"},{"family":"inet6","local":"fe80::bc3a:f2ff:feb6:59f","scope":"link"}]},
+					{"ifname":"eno1","addr_info":[]},
+					{"ifname":"eno2","addr_info":[]},
+					{"ifname":"enp1s0f0","addr_info":[{"family":"inet","local":"104.161.23.202","scope":"global"},{"family":"inet6","local":"2001:db8::10","scope":"global"},{"family":"inet6","local":"fe80::1","scope":"link"}]},
+					{"ifname":"enp1s0f1","addr_info":[{"family":"inet6","local":"fe80::2","scope":"link"}]},
+					{"ifname":"br-aaaaaaaaaaaa","addr_info":[{"family":"inet","local":"172.17.0.1","scope":"global"}]}
+				]`)}, nil
+			}
+			return original(ctx, name, args)
+		}
+		if _, err := h.m.inspect(context.Background(), "host"); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("multiple routed physical uplinks rejected with names", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			second string
+		}{
+			{"ipv4 private second uplink", `{"family":"inet","local":"10.0.0.5","scope":"global"}`},
+			{"ipv6 global second uplink", `{"family":"inet6","local":"2001:db8::20","scope":"global"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := fixture(t)
+				original := h.m.Run
+				h.m.Run = func(ctx context.Context, name string, args []string) (process.Result, error) {
+					if name == "ip" && strings.Join(args, " ") == "-j -d link show" {
+						return process.Result{Stdout: []byte(`[{"ifname":"lo"},{"ifname":"enp1s0f1"},{"ifname":"enp1s0f0"},{"ifname":"br-aaaaaaaaaaaa","linkinfo":{"info_kind":"bridge"}}]`)}, nil
+					}
+					if name == "ip" && strings.Join(args, " ") == "-j addr show" {
+						return process.Result{Stdout: []byte(`[
+							{"ifname":"enp1s0f1","addr_info":[` + tc.second + `]},
+							{"ifname":"enp1s0f0","addr_info":[{"family":"inet","local":"104.161.23.202","scope":"global"}]}
+						]`)}, nil
+					}
+					return original(ctx, name, args)
+				}
+				_, err := h.m.inspect(context.Background(), "host")
+				if err == nil {
+					t.Fatal("accepted multiple routed physical uplinks")
+				}
+				if !strings.Contains(err.Error(), "enp1s0f0, enp1s0f1") {
+					t.Fatalf("expected sorted uplink names in error, got %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("unrecognized interface address fails closed", func(t *testing.T) {
+		h := fixture(t)
+		original := h.m.Run
+		h.m.Run = func(ctx context.Context, name string, args []string) (process.Result, error) {
+			if name == "ip" && strings.Join(args, " ") == "-j addr show" {
+				return process.Result{Stdout: []byte(`[{"ifname":"eth0","addr_info":[{"family":"inet","local":"not-an-ip","scope":"global"}]}]`)}, nil
+			}
+			return original(ctx, name, args)
+		}
+		if _, err := h.m.inspect(context.Background(), "host"); err == nil {
+			t.Fatal("accepted malformed interface address")
+		}
+	})
+}
+
+func TestStockDisabledUbuntuFirewallConfigsAdmitted(t *testing.T) {
+	stockUFW := "# /etc/ufw/ufw.conf\n\nENABLED=no\nLOGLEVEL=low\n"
+	stockNFTFilter := "#!/usr/sbin/nft -f\n\nflush ruleset\n\ntable inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter;\n\t}\n\tchain forward {\n\t\ttype filter hook forward priority filter;\n\t}\n\tchain output {\n\t\ttype filter hook output priority filter;\n\t}\n}\n"
+	stockNFTZero := strings.ReplaceAll(stockNFTFilter, "priority filter;", "priority 0;")
+
+	t.Run("disabled ufw with stock enabled ufw.service and stock disabled nftables.conf", func(t *testing.T) {
+		for _, nftBody := range []string{stockNFTFilter, stockNFTZero} {
+			h := fixture(t)
+			if err := h.m.atomic("/etc/ufw/ufw.conf", []byte(stockUFW), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.m.atomic("/etc/nftables.conf", []byte(nftBody), 0755); err != nil {
+				t.Fatal(err)
+			}
+			original := h.m.Run
+			h.m.Run = func(ctx context.Context, name string, args []string) (process.Result, error) {
+				if name == "systemctl" && len(args) > 1 && args[0] == "show" {
+					switch args[1] {
+					case "ufw.service":
+						return process.Result{Stdout: []byte("LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n")}, nil
+					case "nftables.service":
+						return process.Result{Stdout: []byte("LoadState=loaded\nActiveState=inactive\nUnitFileState=disabled\n")}, nil
+					}
+				}
+				return original(ctx, name, args)
+			}
+			if _, err := h.m.inspect(context.Background(), "host"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	t.Run("active or modified ufw rejected", func(t *testing.T) {
+		for _, body := range []string{
+			"ENABLED=yes\n",
+			"ENABLED=YES\n",
+			"ENABLED=no\nENABLED=yes\n",
+			"ENABLED=no\nIPT_MODULES=\"nf_conntrack\"\n",
+			"ENABLED=no\n$(touch /tmp/pwn)\n",
+			"LOGLEVEL=low\n",
+		} {
+			h := fixture(t)
+			if err := h.m.atomic("/etc/ufw/ufw.conf", []byte(body), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.m.inspect(context.Background(), "host"); err == nil {
+				t.Fatalf("accepted conflicting ufw.conf: %q", body)
+			}
+		}
+		h := fixture(t)
+		original := h.m.Run
+		h.m.Run = func(ctx context.Context, name string, args []string) (process.Result, error) {
+			if name == "systemctl" && len(args) > 1 && args[0] == "show" && args[1] == "ufw.service" {
+				return process.Result{Stdout: []byte("LoadState=loaded\nActiveState=active\nUnitFileState=enabled\n")}, nil
+			}
+			return original(ctx, name, args)
+		}
+		if _, err := h.m.inspect(context.Background(), "host"); err == nil {
+			t.Fatal("accepted active ufw.service without disabled ufw.conf")
+		}
+	})
+
+	t.Run("enabled nftables.service or modified nftables.conf rejected", func(t *testing.T) {
+		for _, state := range []string{
+			"LoadState=loaded\nActiveState=active\nUnitFileState=disabled\n",
+			"LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled\n",
+		} {
+			h := fixture(t)
+			if err := h.m.atomic("/etc/nftables.conf", []byte(stockNFTFilter), 0755); err != nil {
+				t.Fatal(err)
+			}
+			original := h.m.Run
+			h.m.Run = func(ctx context.Context, name string, args []string) (process.Result, error) {
+				if name == "systemctl" && len(args) > 1 && args[0] == "show" && args[1] == "nftables.service" {
+					return process.Result{Stdout: []byte(state)}, nil
+				}
+				return original(ctx, name, args)
+			}
+			if _, err := h.m.inspect(context.Background(), "host"); err == nil {
+				t.Fatalf("accepted nftables.service in state %q", state)
+			}
+		}
+		for _, body := range []string{
+			strings.Replace(stockNFTFilter, "priority filter;", "priority filter; policy drop;", 1),
+			stockNFTFilter + "\ninclude \"/etc/nftables.d/*.nft\"\n",
+			"#!/usr/sbin/nft -f\nflush ruleset\n",
+		} {
+			h := fixture(t)
+			if err := h.m.atomic("/etc/nftables.conf", []byte(body), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.m.inspect(context.Background(), "host"); err == nil {
+				t.Fatalf("accepted non-stock nftables.conf: %q", body)
+			}
+		}
+	})
+}

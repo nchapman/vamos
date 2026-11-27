@@ -72,6 +72,8 @@ func (h *harness) run(_ context.Context, name string, args []string) (process.Re
 	case "ip":
 		if args[len(args)-1] == "show" && strings.Contains(call, "link") {
 			out = `[{"ifname":"lo"},{"ifname":"eth0"},{"ifname":"br-aaaaaaaaaaaa","linkinfo":{"info_kind":"bridge"}}]`
+		} else if args[len(args)-1] == "show" && strings.Contains(call, "addr") {
+			out = `[{"ifname":"lo","addr_info":[{"family":"inet","local":"127.0.0.1","scope":"host"}]},{"ifname":"eth0","addr_info":[{"family":"inet","local":"203.0.113.10","scope":"global"}]},{"ifname":"br-aaaaaaaaaaaa","addr_info":[{"family":"inet","local":"172.17.0.1","scope":"global"}]}]`
 		} else if strings.Contains(call, "rule") {
 			out = `[{"priority":0,"src":"all","table":"local"},{"priority":32766,"src":"all","table":"main"}]`
 		} else {

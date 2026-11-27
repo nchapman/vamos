@@ -110,20 +110,25 @@ after enable. Other custom mangle policy is unsupported.
   for that release. Preflight therefore refuses host-networked application
   containers (the existing Caddy exception is unchanged). No service ports are
   added to INPUT; host-network listeners are subject to existing host policy.
-- Existing UFW/firewalld/nftables/persistent iptables configuration files are
-  rejected even if inactive. Installing a package can leave such files: remove
-  the conflicting configuration deliberately, not through this package.
+- Existing firewalld/persistent iptables configuration files and any active,
+  enabled, or customized UFW/nftables configurations are rejected. Stock
+  disabled Ubuntu UFW (`/etc/ufw/ufw.conf` containing only stock settings with
+  `ENABLED=no`, alongside Ubuntu's default `ufw.service` and pristine live
+  tables) and Ubuntu's stock empty `/etc/nftables.conf` when `nftables.service`
+  is disabled and inactive are permitted because neither modifies netfilter on
+  boot or stop.
   Native nft inspection is required even with iptables-legacy: iptables-save alone
   cannot prove the absence of hidden native nftables policy. When `nft` is absent,
   inspection uses the libnftables public API via Python 3's standard ctypes library
   (Ubuntu docker.io supplies libnftables1). No inspection errors are suppressed.
-  If neither path is available, lifecycle must supply the dependency; installing
-  nftables itself may create `/etc/nftables.conf`, still treated as a conflict.
+  If neither path is available, lifecycle must supply the dependency.
 - Foreign filter rules, custom routing/VPN links, custom policy routing,
-  additional physical uplinks and nondefault Docker NAT/raw forms are rejected. Docker's
-  standard per-subnet MASQUERADE and inventory-bound endpoint raw drops are
-  supported, including inventory-bound published-loopback raw drops. Older
-  per-container hairpin MASQUERADE layouts are not.
+  multiple routed physical uplinks and nondefault Docker NAT/raw forms are rejected.
+  Unused physical NICs and link-local-only adapters (such as BMC USB gadgets)
+  are ignored when counting uplinks. Docker's standard per-subnet MASQUERADE and
+  inventory-bound endpoint raw drops are supported, including inventory-bound
+  published-loopback raw drops. Older per-container hairpin MASQUERADE layouts
+  are not.
 
 ## Failure/recovery and verification limits
 

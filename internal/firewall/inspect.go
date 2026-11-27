@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,7 +49,25 @@ func (m *Manager) inspect(ctx context.Context, hostID string) (plan, error) {
 	if err != nil || !strings.Contains("\n"+string(release), "\nID=ubuntu\n") {
 		return p, fmt.Errorf("only dedicated Ubuntu hosts are supported")
 	}
+	ufwDisabled := false
 	for _, file := range []string{"/etc/ufw/ufw.conf", "/etc/firewalld/firewalld.conf", "/etc/nftables.conf", "/etc/iptables/rules.v4", "/etc/iptables/rules.v6"} {
+		if file == "/etc/ufw/ufw.conf" || file == "/etc/nftables.conf" {
+			data, err := os.ReadFile(m.path(file))
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return p, err
+			}
+			if file == "/etc/ufw/ufw.conf" && isDisabledUFWConfig(data) {
+				ufwDisabled = true
+				continue
+			}
+			if file == "/etc/nftables.conf" && isStockEmptyNFTablesConf(data) {
+				continue
+			}
+			return p, fmt.Errorf("conflicting firewall configuration %s; use user-managed mode or explicitly remove the conflicting configuration first", file)
+		}
 		if _, err := os.Stat(m.path(file)); err == nil {
 			return p, fmt.Errorf("conflicting firewall configuration %s; use user-managed mode or explicitly remove the conflicting configuration first", file)
 		} else if !os.IsNotExist(err) {
@@ -60,7 +79,10 @@ func (m *Manager) inspect(ctx context.Context, hostID string) (plan, error) {
 		if err != nil {
 			return p, err
 		}
-		if strings.Contains(out, "ActiveState=active") || strings.Contains(out, "UnitFileState=enabled") {
+		if unit == "ufw.service" && ufwDisabled {
+			continue
+		}
+		if strings.Contains(out, "ActiveState=active") || strings.Contains(out, "ActiveState=activating") || strings.Contains(out, "ActiveState=reloading") || strings.Contains(out, "UnitFileState=enabled") {
 			return p, fmt.Errorf("conflicting manager %s", unit)
 		}
 	}
@@ -239,11 +261,11 @@ func (m *Manager) inspect(ctx context.Context, hostID string) (plan, error) {
 	if err = json.Unmarshal([]byte(links), &ls); err != nil {
 		return p, err
 	}
-	external := 0
+	physical := map[string]bool{}
 	for _, l := range ls {
 		kind := l.LinkInfo.Kind
 		if kind == "" && l.IfName != "lo" {
-			external++
+			physical[l.IfName] = true
 		}
 		if kind == "bridge" {
 			if !contains(p.Bridges, l.IfName) {
@@ -258,11 +280,20 @@ func (m *Manager) inspect(ctx context.Context, hostID string) (plan, error) {
 			return p, fmt.Errorf("VPN interface unsupported")
 		}
 	}
+	addrs, err := m.command(ctx, "ip", "-j", "addr", "show")
+	if err != nil {
+		return p, err
+	}
+	uplinks, err := routedPhysicalUplinks(addrs, physical)
+	if err != nil {
+		return p, err
+	}
 	// Virtualized hosts may expose their uplink as a veth. The policy treats
 	// every non-approved ingress interface identically; none becomes trusted
-	// merely because no physical NIC was reported.
-	if external > 1 {
-		return p, fmt.Errorf("multiple physical uplinks are unsupported (found %d)", external)
+	// merely because no physical NIC was reported. Unused bare-metal NICs and
+	// link-local-only adapters (such as BMC USB gadgets) are not routed uplinks.
+	if len(uplinks) > 1 {
+		return p, fmt.Errorf("multiple physical uplinks are unsupported (found %d: %s)", len(uplinks), strings.Join(uplinks, ", "))
 	}
 	for _, family := range []string{"-4", "-6"} {
 		data, e := m.command(ctx, "ip", "-j", family, "rule", "show")
@@ -467,4 +498,118 @@ func validateRoutingRules(data string) error {
 		return fmt.Errorf("missing default routing policies")
 	}
 	return nil
+}
+
+var ufwValue = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// isDisabledUFWConfig reports whether /etc/ufw/ufw.conf contains only stock
+// key/value settings with ENABLED=no. Ubuntu's ufw.service is enabled by
+// default and exits without modifying netfilter rules when ENABLED=no.
+func isDisabledUFWConfig(data []byte) bool {
+	seenEnabled := false
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok || !ufwValue.MatchString(val) {
+			return false
+		}
+		switch key {
+		case "ENABLED":
+			if seenEnabled || val != "no" {
+				return false
+			}
+			seenEnabled = true
+		case "LOGLEVEL":
+		default:
+			return false
+		}
+	}
+	return seenEnabled
+}
+
+// isStockEmptyNFTablesConf reports whether /etc/nftables.conf matches the
+// default empty ruleset template shipped by Ubuntu's nftables package.
+func isStockEmptyNFTablesConf(data []byte) bool {
+	var got []string
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		for _, ch := range []string{"{", "}", ";"} {
+			line = strings.ReplaceAll(line, ch, " "+ch+" ")
+		}
+		got = append(got, strings.Fields(line)...)
+	}
+	for _, prio := range []string{"filter", "0"} {
+		want := []string{
+			"flush", "ruleset",
+			"table", "inet", "filter", "{",
+			"chain", "input", "{", "type", "filter", "hook", "input", "priority", prio, ";", "}",
+			"chain", "forward", "{", "type", "filter", "hook", "forward", "priority", prio, ";", "}",
+			"chain", "output", "{", "type", "filter", "hook", "output", "priority", prio, ";", "}",
+			"}",
+		}
+		if slices.Equal(got, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func routedPhysicalUplinks(data string, physical map[string]bool) ([]string, error) {
+	var ifaces []struct {
+		IfName   string `json:"ifname"`
+		AddrInfo []struct {
+			Family string `json:"family"`
+			Local  string `json:"local"`
+			Scope  string `json:"scope"`
+		} `json:"addr_info"`
+	}
+	if err := json.Unmarshal([]byte(data), &ifaces); err != nil {
+		return nil, err
+	}
+	var uplinks []string
+	seen := map[string]bool{}
+	for _, iface := range ifaces {
+		if !physical[iface.IfName] {
+			continue
+		}
+		hasRouted := false
+		for _, addr := range iface.AddrInfo {
+			if addr.Family != "inet" && addr.Family != "inet6" {
+				continue
+			}
+			routed, err := isRoutedUplinkAddr(addr.Local, addr.Scope)
+			if err != nil {
+				return nil, fmt.Errorf("interface %s: %w", iface.IfName, err)
+			}
+			if routed {
+				hasRouted = true
+			}
+		}
+		if hasRouted && !seen[iface.IfName] {
+			seen[iface.IfName] = true
+			uplinks = append(uplinks, iface.IfName)
+		}
+	}
+	sort.Strings(uplinks)
+	return uplinks, nil
+}
+
+func isRoutedUplinkAddr(local, scope string) (bool, error) {
+	ip := net.ParseIP(local)
+	if ip == nil {
+		return false, fmt.Errorf("unrecognized interface address %q", local)
+	}
+	if scope == "host" || scope == "link" {
+		return false, nil
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false, nil
+	}
+	return true, nil
 }

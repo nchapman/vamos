@@ -66,9 +66,11 @@ server accepted confirmation. Registration is retained if firewall setup fails.
 - Native nftables inspection is required even with iptables-legacy. It uses `nft`
   or, when that CLI is absent, Python 3 and the libnftables shared library supplied
   by Ubuntu docker.io. Missing both inspection paths fails admission;
-  iptables-save alone is not a safe substitute. Installing the nftables package
-  can leave `/etc/nftables.conf`, which is also a conflict and must be handled
-  explicitly during dependency provisioning.
+  iptables-save alone is not a safe substitute. Stock disabled Ubuntu UFW
+  (`/etc/ufw/ufw.conf` with `ENABLED=no` and pristine live tables) and Ubuntu's
+  stock empty `/etc/nftables.conf` with `nftables.service` disabled and inactive
+  are allowed; any enabled/active manager or customized firewall configuration
+  is still refused.
 - Cloud/provider firewalls remain separate: allow necessary ports there too.
   Root and Docker administrators remain trusted and can change host networking.
 
