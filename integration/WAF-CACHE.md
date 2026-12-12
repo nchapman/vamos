@@ -21,6 +21,9 @@ The suite checks:
   primary hostname and alias each get their own budget.
 - Blocks take precedence over redirects; more specific redirects win and do
   not copy the original path suffix or query string.
+- `redirect_https: false` serves the application directly on plain HTTP with the
+  same path and query and the WAF still blocking there, while a default service
+  on the same host answers plain HTTP with a bare `308` to HTTPS.
 - A cached response survives the runner's machine restart, with its original
   origin ID and a cache HIT header. The middleware probes run again afterward.
 

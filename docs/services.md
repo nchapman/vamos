@@ -29,6 +29,40 @@ disables ingress encoding, not compression performed by the application.
 These switches apply to the service's generated hostname and custom domains.
 Replica load balancing and failover remain managed by Vamos.
 
+### Serving plain HTTP without the HTTPS redirect
+
+By default Caddy answers plain HTTP with `308 Permanent Redirect` to HTTPS.
+For a curl-first or machine-readable endpoint, opt a service out of that
+redirect so both schemes reach the application directly:
+
+```yaml
+app: geo
+services:
+  web:
+    build: .
+    http:
+      port: 8080
+      redirect_https: false
+```
+
+```console
+$ curl geo.example.com
+London, England, United Kingdom
+```
+
+Omit the option (or set it to `true`) to keep the redirect. The opt-in is per
+service: other services on the same host keep redirecting, and removing the
+option and redeploying restores the redirect. Paths and query strings are
+forwarded unchanged on both schemes, and the service's WAF, cache,
+compression, rate limits and explicit `redirects` apply identically to plain
+HTTP. Automatic certificate issuance and renewal are unchanged, and
+application-issued redirects still work.
+
+**Plain HTTP is unencrypted.** Enable it only for public, non-sensitive
+responses. Browsers that honor `Strict-Transport-Security` upgrade to HTTPS on
+their own once the application sends that header, so this option mainly
+affects clients that do not follow redirects, such as `curl`.
+
 ### Rate limits and redirects
 
 Add rules under a public service's `http` block. Omit both lists to keep the

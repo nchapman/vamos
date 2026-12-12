@@ -46,6 +46,43 @@ def request(h, host, path, gzip=False, *, retry=True, forwarded_for=None):
     return status, headers, body
 
 
+def plain_request(h, host, path):
+    # Plain HTTP to the Caddy container itself: no redirect following, no TLS.
+    # Same retry envelope as request(): the first probe runs right after deploy.
+    response = h.command(['curl', '--silent', '--show-error', '--max-time', '30',
+                          '--noproxy', '*', '--resolve', f'{host}:80:127.0.0.1',
+                          '--retry', '8', '--retry-connrefused', '--retry-delay', '1', '--retry-max-time', '30',
+                          '--dump-header', '-', '--write-out', '\n%{redirect_url}',
+                          f'http://{host}{path}'], user='root').stdout
+    head, rest = response.split(b'\r\n\r\n', 1)
+    lines = head.decode().split('\r\n')
+    status = int(lines[0].split()[1])
+    headers = {k.lower(): v.strip() for line in lines[1:] for k, v in [line.split(':', 1)]}
+    body, redirect = rest.rsplit(b'\n', 1)
+    return status, headers, body, redirect.decode()
+
+
+def redirect_opt_in_checks(h, hosts):
+    plain_host, default_host = hosts['plainhttp'], hosts['default']
+    path = '/plain/' + secrets.token_hex(8) + '?q=' + secrets.token_hex(4)
+    # The opted-in service answers plain HTTP directly with the same path and
+    # query, and identically over HTTPS. No redirect is emitted on either.
+    for scheme, fetch in (('http', plain_request), ('https', request)):
+        status, headers, body = fetch(h, plain_host, path)[:3]
+        require(status == 200 and 'x-origin-id' in headers,
+                f'{scheme}: opted-in service did not answer directly: {(status, headers)}')
+        require(body.endswith(b'origin response '), f'{scheme}: body was not the application response')
+    # The same ingress protections apply on plain HTTP: the WAF must block there
+    # too (checks() covers the HTTPS side for every service).
+    status, headers = plain_request(h, plain_host, '/attack?q=%27%20OR%20%271%27%3D%271')[:2]
+    require(status == 403, f'http: WAF did not block a SQL injection probe: {(status, headers)}')
+    # Opting out is per service: the default service still redirects, with a
+    # bare 308 and an empty body rather than an origin response.
+    status, headers, body, redirect = plain_request(h, default_host, path)
+    require(status == 308 and redirect == f'https://{default_host}{path}' and body == b'' and 'x-origin-id' not in headers,
+            f'default service did not redirect plain HTTP: {(status, headers, body, redirect)}')
+
+
 def cache_pair(h, host, path, enabled):
     first, second = request(h, host, path), request(h, host, path)
     require(first[0] == second[0] == 200, 'benign request failed')
@@ -97,6 +134,7 @@ def whole_site_budget_checks(h, hosts):
 
 def checks(h, state):
     hosts = state['hosts']
+    redirect_opt_in_checks(h, hosts)
     for attack in ["1' OR '1'='1", '<script>alert(1)</script>']:
         path = '/attack?q=' + quote(attack, safe='')
         for service in ('default', 'cacheoff', 'compressionoff'):
@@ -127,7 +165,7 @@ def prepare(h):
     directory = h.work / app
     directory.mkdir()
     services = {}
-    for name, feature in [('default', None), ('wafoff', 'waf'), ('cacheoff', 'cache'), ('compressionoff', 'compression')]:
+    for name, feature in [('default', None), ('wafoff', 'waf'), ('cacheoff', 'cache'), ('compressionoff', 'compression'), ('plainhttp', 'redirect_https')]:
         http = {'port': 8080}
         if feature:
             http[feature] = False
@@ -174,6 +212,8 @@ def verify_restart(h):
     (h.artifacts / 'waf-cache-summary.json').write_text(json.dumps({
         'passed': True,
         'verified': ['SQLi and XSS blocked', 'waf:false allows identical probes',
+                     'redirect_https:false serves HTTP and HTTPS directly with the WAF active',
+                     'default services still answer plain HTTP with 308',
                      'cache HIT preserves origin identity and body', 'cache:false bypasses cache',
                      'no-store honored', 'gzip enabled by default and compression:false disables it',
                      'nonempty disk cache', 'cached response survives machine restart',

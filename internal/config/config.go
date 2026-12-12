@@ -141,14 +141,15 @@ func (b *Build) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type HTTP struct {
-	Port        int        `yaml:"port"`
-	Health      string     `yaml:"health"`
-	Domains     []string   `yaml:"domains,omitempty"`
-	WAF         *bool      `yaml:"waf,omitempty" json:"WAF,omitempty"`
-	Cache       *bool      `yaml:"cache,omitempty" json:"Cache,omitempty"`
-	Compression *bool      `yaml:"compression,omitempty" json:"Compression,omitempty"`
-	RateLimit   []RateRule `yaml:"rate_limit,omitempty" json:"RateLimit,omitempty"`
-	Redirects   []Redirect `yaml:"redirects,omitempty" json:"Redirects,omitempty"`
+	Port          int        `yaml:"port"`
+	Health        string     `yaml:"health"`
+	Domains       []string   `yaml:"domains,omitempty"`
+	WAF           *bool      `yaml:"waf,omitempty" json:"WAF,omitempty"`
+	Cache         *bool      `yaml:"cache,omitempty" json:"Cache,omitempty"`
+	Compression   *bool      `yaml:"compression,omitempty" json:"Compression,omitempty"`
+	RedirectHTTPS *bool      `yaml:"redirect_https,omitempty" json:"RedirectHTTPS,omitempty"`
+	RateLimit     []RateRule `yaml:"rate_limit,omitempty" json:"RateLimit,omitempty"`
+	Redirects     []Redirect `yaml:"redirects,omitempty" json:"Redirects,omitempty"`
 }
 
 // WAFEnabled reports whether the OWASP Coraza WAF is enabled; omission is true.
@@ -169,12 +170,19 @@ func (h HTTP) CompressionEnabled() bool {
 	return h.Compression == nil || *h.Compression
 }
 
-// NormalizeFeatures keeps explicit true equivalent to omission.
+// HTTPRedirectEnabled reports whether Caddy redirects plain HTTP to HTTPS;
+// omission is true. Disabling it serves the application on both schemes.
+func (h HTTP) HTTPRedirectEnabled() bool {
+	return h.RedirectHTTPS == nil || *h.RedirectHTTPS
+}
+
+// NormalizeFeatures keeps explicit true equivalent to omission. The HTTPS
+// redirect flag normalizes the same way, so only its opt-out is persisted.
 func (h *HTTP) NormalizeFeatures() {
 	if h == nil {
 		return
 	}
-	for _, feature := range []**bool{&h.WAF, &h.Cache, &h.Compression} {
+	for _, feature := range []**bool{&h.WAF, &h.Cache, &h.Compression, &h.RedirectHTTPS} {
 		if *feature != nil && **feature {
 			*feature = nil
 		}
@@ -185,18 +193,19 @@ func (h *HTTP) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind != yaml.MappingNode {
 		return fmt.Errorf("line %d: http must be a mapping", value.Line)
 	}
-	if err := checkMappingKeys(value, "config.HTTP", "port", "health", "domains", "waf", "cache", "compression", "rate_limit", "redirects"); err != nil {
+	if err := checkMappingKeys(value, "config.HTTP", "port", "health", "domains", "waf", "cache", "compression", "redirect_https", "rate_limit", "redirects"); err != nil {
 		return err
 	}
 	var raw struct {
-		Port        int        `yaml:"port"`
-		Health      *string    `yaml:"health"`
-		Domains     []string   `yaml:"domains,omitempty"`
-		WAF         *bool      `yaml:"waf,omitempty"`
-		Cache       *bool      `yaml:"cache,omitempty"`
-		Compression *bool      `yaml:"compression,omitempty"`
-		RateLimit   []RateRule `yaml:"rate_limit,omitempty"`
-		Redirects   []Redirect `yaml:"redirects,omitempty"`
+		Port          int        `yaml:"port"`
+		Health        *string    `yaml:"health"`
+		Domains       []string   `yaml:"domains,omitempty"`
+		WAF           *bool      `yaml:"waf,omitempty"`
+		Cache         *bool      `yaml:"cache,omitempty"`
+		Compression   *bool      `yaml:"compression,omitempty"`
+		RedirectHTTPS *bool      `yaml:"redirect_https,omitempty"`
+		RateLimit     []RateRule `yaml:"rate_limit,omitempty"`
+		Redirects     []Redirect `yaml:"redirects,omitempty"`
 	}
 	if err := value.Decode(&raw); err != nil {
 		return err
@@ -210,6 +219,7 @@ func (h *HTTP) UnmarshalYAML(value *yaml.Node) error {
 	h.WAF = raw.WAF
 	h.Cache = raw.Cache
 	h.Compression = raw.Compression
+	h.RedirectHTTPS = raw.RedirectHTTPS
 	h.RateLimit = raw.RateLimit
 	h.Redirects = raw.Redirects
 	h.NormalizeFeatures()

@@ -36,7 +36,13 @@ func writeCaddySite(out *strings.Builder, host, upstreams string, h config.HTTP)
 	if strings.Contains(upstreams, " ") {
 		handlers.WriteString(" {\n\t\tlb_policy round_robin\n\t\tlb_try_duration 5s\n\t\tfail_duration 10s\n\t}")
 	}
-	fmt.Fprintf(out, "\n%s {\n", host)
+	// Listing both schemes disables only this site's automatic HTTP-to-HTTPS
+	// redirect; TLS and the HTTP-01 challenge solver stay managed by Caddy.
+	address := host
+	if !h.HTTPRedirectEnabled() {
+		address = "http://" + host + ", https://" + host
+	}
+	fmt.Fprintf(out, "\n%s {\n", address)
 	if len(h.RateLimit) > 0 || len(h.Redirects) > 0 {
 		// Caddy's default directive order would run redir before the limiter.
 		// Keep the old rendering for sites without rules to preserve drift checks.
