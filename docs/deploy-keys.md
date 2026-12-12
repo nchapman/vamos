@@ -47,3 +47,65 @@ vamos server principal list --server prod
 ```
 
 Revocation stops new requests; it does not cancel previously admitted operations, disconnect an active console, or undo changes the key already made. Other keys, including the bootstrap operator's, continue to work. If a response is lost, inspect `list` and repeat the same intended action before issuing a different grant.
+
+## Deploy from GitHub Actions
+
+The reusable workflow [`.github/workflows/deploy-app.yml`](../.github/workflows/deploy-app.yml) deploys one app from a CI runner using a scoped deploy key. It installs a pinned release CLI (checksum-verified), writes the runner SSH identity and known hosts, registers the server with `server connect --bridge`, binds each service already deployed for the app (fresh checkouts have no identity bindings), runs `vamos deploy`, and prints status as evidence. Builds run remotely on the host; the runner needs no Docker or registry access.
+
+### One-time setup (administrator)
+
+1. Generate a dedicated keypair for the app and keep the private key only for secret storage:
+
+   ```sh
+   ssh-keygen -t ed25519 -N '' -C 'vamos-ci:<app>@github-actions' -f ~/vamos-<app>-ci
+   ```
+
+2. Grant the public key as a single-app principal (see above):
+
+   ```sh
+   vamos server principal grant --server prod --app <app> --key ~/vamos-<app>-ci.pub --yes <app>-ci
+   ```
+
+3. Store two repository secrets in the app repository:
+   - `VAMOS_SSH_KEY`: the private key file contents.
+   - `VAMOS_KNOWN_HOSTS`: the independently verified `known_hosts` line(s) for the server. Generate them for the actual port — a non-standard port requires the bracketed form, e.g. `ssh-keyscan -p 1022 <host>`. Verify the fingerprints out of band; do not trust a keyscan fetched from the runner network.
+
+### Call the workflow
+
+Pin the workflow by release tag (or commit SHA) and pass the server identity. `version` pins the installed CLI; bump it together with the workflow ref when cutting a release:
+
+```yaml
+name: Deploy
+on:
+  push:
+    branches: [main]
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  deploy:
+    uses: nchapman/vamos/.github/workflows/deploy-app.yml@v0.11.0
+    with:
+      server: prod
+      ssh-host: server.example.com
+      ssh-port: '22'
+      manifest: vamos.yaml          # optional; default
+      base-domain: apps.example.com # optional; omit to verify the host's own
+      version: v0.11.0
+    secrets:
+      VAMOS_SSH_KEY: ${{ secrets.VAMOS_SSH_KEY }}
+      VAMOS_KNOWN_HOSTS: ${{ secrets.VAMOS_KNOWN_HOSTS }}
+```
+
+Gate deployment on your test suite by calling it as a required job (`uses: ./.github/workflows/ci.yml` with a `workflow_call` trigger, then `needs:`), or merge the check into the same workflow.
+
+### Operating notes
+
+- **App runtime secrets stay staged server-side.** CI re-applies the pinned versions on every deploy and never needs the values. Rotating a secret remains an explicit local or scheduled operation: `vamos secrets stage --stdin NAME`, then deploy.
+- **New services need no prior binding.** A genuinely new service is created by the first deploy; later runs bind it like any other existing service.
+- **Protected or `update: manual` services are not refreshed by an ordinary whole-app deploy.** Use the scoped preview/approval flow from the owner's machine; a CI deploy of the rest of the app still proceeds.
+- **Retries are safe.** A failed run has not changed the effective release unless its deploy completed; rerun the workflow or dispatch it for a manual deploy. `workflow_dispatch` deploys the selected branch, so normally dispatch `main`.
+- **Host administration stays out of CI.** The scoped key cannot list other apps, grant keys or administer the host; `server upgrade`, firewall and teardown remain root tasks.
+- If the SSH connection to the host is flaky, a deploy may report an unknown outcome. Inspect `vamos status --server NAME --app APP` before rerunning; a queued or active operation is reconciled by the host, not by a second runner.

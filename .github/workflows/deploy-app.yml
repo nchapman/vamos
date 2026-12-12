@@ -1,0 +1,158 @@
+name: Deploy app
+
+# Reusable deployment workflow for Vamos apps. Callers pin this file by
+# release tag (or commit SHA) and pass their server, SSH target and pinned
+# Vamos version. Bump the `version` input default in the same commit that
+# cuts a release so callers and workflow versions move together.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Vamos release to install (pins the client and deploy protocol)
+        required: false
+        type: string
+        default: v0.11.0
+      server:
+        description: Registered server name; must match the installed host identity
+        required: true
+        type: string
+      ssh-host:
+        description: Server address used as the runner SSH HostName
+        required: true
+        type: string
+      ssh-port:
+        description: SSH port
+        required: false
+        type: string
+        default: '22'
+      manifest:
+        description: App manifest path, relative to the repository root
+        required: false
+        type: string
+        default: vamos.yaml
+      base-domain:
+        description: Expected installed base domain; empty verifies the host's own
+        required: false
+        type: string
+        default: ''
+    secrets:
+      VAMOS_SSH_KEY:
+        description: Private key of the app's CI deploy principal
+        required: true
+      VAMOS_KNOWN_HOSTS:
+        description: Verified known_hosts line(s) for ssh-host; non-standard ports need the [host]:port form
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  SERVER: ${{ inputs.server }}
+  MANIFEST: ${{ inputs.manifest }}
+  BASE_DOMAIN: ${{ inputs.base-domain }}
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.server }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Vamos CLI
+        env:
+          VAMOS_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${VAMOS_VERSION#v}"
+          bundle="vamos_${version}_linux_amd64"
+          base="https://github.com/nchapman/vamos/releases/download/v${version}"
+          curl -fsSL -o "$RUNNER_TEMP/$bundle.tar.gz" "$base/$bundle.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/SHA256SUMS" "$base/SHA256SUMS"
+          expected=$(awk -v f="$bundle.tar.gz" '$2 == f { print $1; exit }' "$RUNNER_TEMP/SHA256SUMS")
+          if [ -z "$expected" ]; then
+            echo "::error::No published checksum for $bundle.tar.gz"
+            exit 1
+          fi
+          actual=$(sha256sum "$RUNNER_TEMP/$bundle.tar.gz" | awk '{print $1}')
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Checksum mismatch for $bundle.tar.gz"
+            exit 1
+          fi
+          mkdir -p "$HOME/.local/bin"
+          tar -xzf "$RUNNER_TEMP/$bundle.tar.gz" --strip-components=1 -C "$HOME/.local/bin"
+          rm -f "$RUNNER_TEMP/$bundle.tar.gz" "$RUNNER_TEMP/SHA256SUMS"
+          "$HOME/.local/bin/vamos" version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        shell: bash
+
+      - name: Configure deploy SSH
+        env:
+          VAMOS_SSH_KEY: ${{ secrets.VAMOS_SSH_KEY }}
+          VAMOS_KNOWN_HOSTS: ${{ secrets.VAMOS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [ -z "$VAMOS_SSH_KEY" ] || [ -z "$VAMOS_KNOWN_HOSTS" ]; then
+            echo "::error::VAMOS_SSH_KEY and VAMOS_KNOWN_HOSTS repository secrets are required"
+            exit 1
+          fi
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          umask 077
+          printf '%s\n' "$VAMOS_SSH_KEY" > "$HOME/.ssh/vamos_ci"
+          printf '%s\n' "$VAMOS_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          {
+            echo "Host $SERVER"
+            echo "  HostName ${{ inputs.ssh-host }}"
+            echo "  Port ${{ inputs.ssh-port }}"
+            echo "  User vamos"
+            echo "  IdentityFile ~/.ssh/vamos_ci"
+            echo "  IdentitiesOnly yes"
+          } > "$HOME/.ssh/config"
+        shell: bash
+
+      - name: Register server over the deploy bridge
+        run: |
+          set -euo pipefail
+          args=(server connect --bridge)
+          if [ -n "$BASE_DOMAIN" ]; then
+            args+=(--domain "$BASE_DOMAIN")
+          fi
+          vamos "${args[@]}" "$SERVER" "$SERVER"
+        shell: bash
+
+      - name: Bind existing services
+        run: |
+          set -euo pipefail
+          # A fresh checkout has no .vamos/ bindings, and deploying an existing
+          # service from a new directory requires explicit identity binding.
+          # Brand-new apps report "app is unmanaged"; the deploy creates them.
+          status_json="$RUNNER_TEMP/status.json"
+          status_err="$RUNNER_TEMP/status.err"
+          if vamos status --server "$SERVER" -f "$MANIFEST" --json > "$status_json" 2> "$status_err"; then
+            while IFS= read -r service; do
+              [ -n "$service" ] || continue
+              echo "Binding existing service: $service"
+              vamos service bind "$service" --server "$SERVER" -f "$MANIFEST"
+            done < <(jq -r '.services | keys[]' "$status_json")
+          elif grep -q 'app is unmanaged' "$status_err"; then
+            echo "::notice::App is not deployed yet; the deploy will create its services."
+          else
+            cat "$status_err" >&2
+            echo "::error::Could not read app status; resolve the cause before retrying."
+            exit 1
+          fi
+        shell: bash
+
+      - name: Deploy
+        run: |
+          set -euo pipefail
+          vamos deploy --server "$SERVER" -f "$MANIFEST"
+        shell: bash
+
+      - name: Deployment status
+        run: |
+          set -uo pipefail
+          vamos status --server "$SERVER" -f "$MANIFEST"
+        shell: bash
