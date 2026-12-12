@@ -3,6 +3,8 @@ package deploy
 import (
 	"strings"
 	"testing"
+
+	"github.com/nchapman/vamos/internal/config"
 )
 
 func TestHTTPFeaturesAreIndependentPerRoute(t *testing.T) {
@@ -118,5 +120,109 @@ func TestRedirectOptInCoversCustomAliases(t *testing.T) {
 	// The sibling service was not opted in and keeps its redirect.
 	if !strings.Contains(routes, "\nnotes-api.example.com {\n") || strings.Contains(routes, "http://notes-api.example.com") {
 		t.Fatalf("sibling service inherited the redirect opt-in: %s", routes)
+	}
+}
+
+// A service unavailable during replacement still honors its redirect opt-out,
+// so plain-HTTP clients receive the 503 directly instead of a 308 first.
+// Default services keep their bare address for the unavailable window.
+func TestUnavailableSiteKeepsRedirectOptOut(t *testing.T) {
+	m, _ := setup(t)
+	disabled := false
+	optOut := routeTestJournal("notes")
+	// A real redeploy opts out both the serving release and its replacement;
+	// the stable and candidate views must then agree on the site address. The
+	// service under test is not the one mid-promotion, so it is unavailable in
+	// both views.
+	for _, r := range []*release{optOut.ServiceStates["web"].Current, optOut.ServiceStates["web"].Candidate} {
+		cfg := *r.Config
+		h := *cfg.HTTP
+		h.RedirectHTTPS = &disabled
+		cfg.HTTP = &h
+		r.Config = &cfg
+	}
+	optOut.ServiceStates["web"].Unavailable = true
+	want := "\nhttp://notes.example.com, https://notes.example.com {\n\trespond \"Service unavailable\" 503\n}\n"
+	for _, candidate := range []bool{false, true} {
+		routes, err := m.routes(optOut, candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(routes, want) {
+			t.Fatalf("candidate=%v: unavailable site ignored redirect opt-out:\n%s", candidate, routes)
+		}
+		// api is default and available: it renders as a live site with its bare
+		// address, so the opt-out stays scoped to the unavailable service.
+		if !strings.Contains(routes, "\nnotes-api.example.com {\n") || strings.Contains(routes, "http://notes-api.example.com") {
+			t.Fatalf("candidate=%v: default live site wrong:\n%s", candidate, routes)
+		}
+	}
+}
+
+// A replacement that flips the flag has no single right address mid-window,
+// so the site keeps the redirect until promotion settles the new release.
+func TestUnavailableSiteIgnoresHalfChangedRedirectOptOut(t *testing.T) {
+	m, _ := setup(t)
+	disabled := false
+	half := routeTestJournal("notes")
+	cfg := *half.ServiceStates["web"].Candidate.Config
+	h := *cfg.HTTP
+	h.RedirectHTTPS = &disabled
+	cfg.HTTP = &h
+	half.ServiceStates["web"].Candidate.Config = &cfg
+	half.ServiceStates["web"].Unavailable = true
+	for _, candidate := range []bool{false, true} {
+		routes, err := m.routes(half, candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(routes, "http://notes.example.com") {
+			t.Fatalf("candidate=%v: unavailable site changed address on a half-changed opt-out:\n%s", candidate, routes)
+		}
+		if !strings.Contains(routes, "\nnotes.example.com {\n\trespond \"Service unavailable\" 503\n}\n") {
+			t.Fatalf("candidate=%v: unavailable site lost its 503 block:\n%s", candidate, routes)
+		}
+	}
+}
+
+// The unavailable window falls back to the redirect whenever the opt-out is not
+// positively established by every release involved: missing releases, a missing
+// service config, or a service without public HTTP.
+func TestUnavailableSiteFallsBackToRedirectWithoutPositiveOptOut(t *testing.T) {
+	disabled := false
+	optedOut := &config.HTTP{Port: 8080, RedirectHTTPS: &disabled}
+	withHTTP := func(h *config.HTTP) *release {
+		r := &release{}
+		if h != nil {
+			r.Config = &config.Service{HTTP: h}
+		}
+		return r
+	}
+	for name, slot := range map[string]*serviceState{
+		"no releases":          {},
+		"current only default": {Current: withHTTP(&config.HTTP{Port: 8080})},
+		"current opted out, candidate missing config": {Current: withHTTP(optedOut), Candidate: withHTTP(nil)},
+		"current opted out, candidate has no http": {Current: withHTTP(optedOut),
+			Candidate: &release{Config: &config.Service{}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if keepsRedirectOptOut(slot) {
+				t.Fatal("treated an unestablished opt-out as established")
+			}
+		})
+	}
+	// Positive cases, so the table above is not vacuous. A missing release is
+	// not a disagreement: when only a candidate exists it is the sole release
+	// involved, so its opt-out stands.
+	for name, slot := range map[string]*serviceState{
+		"both releases":  {Current: withHTTP(optedOut), Candidate: withHTTP(optedOut)},
+		"current only":   {Current: withHTTP(optedOut)},
+		"candidate only": {Candidate: withHTTP(optedOut)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !keepsRedirectOptOut(slot) {
+				t.Fatal("opt-out present in every release was not honored")
+			}
+		})
 	}
 }

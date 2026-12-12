@@ -56,7 +56,9 @@ option and redeploying restores the redirect. Paths and query strings are
 forwarded unchanged on both schemes, and the service's WAF, cache,
 compression, rate limits and explicit `redirects` apply identically to plain
 HTTP. Automatic certificate issuance and renewal are unchanged, and
-application-issued redirects still work.
+application-issued redirects still work. The opt-out also holds while the
+service is unavailable during a replacement: plain HTTP receives the same
+`503` as HTTPS rather than a redirect first.
 
 **Plain HTTP is unencrypted.** Enable it only for public, non-sensitive
 responses. Browsers that honor `Strict-Transport-Security` upgrade to HTTPS on

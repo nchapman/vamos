@@ -198,6 +198,7 @@ func (m *Manager) routes(j *journal, candidate bool) (string, error) {
 	type routeEntry struct {
 		upstreams   string
 		unavailable bool
+		noRedirect  bool // unavailable sites only: keep the redirect opt-out's address
 		http        config.HTTP
 	}
 	routes := map[string]routeEntry{}
@@ -262,11 +263,12 @@ func (m *Manager) routes(j *journal, candidate bool) (string, error) {
 				if err != nil {
 					return "", err
 				}
+				entry := routeEntry{unavailable: true, noRedirect: keepsRedirectOptOut(slot)}
 				for _, host := range hosts {
 					if _, exists := routes[host]; exists {
 						return "", errors.New("duplicate unavailable route")
 					}
-					routes[host] = routeEntry{unavailable: true}
+					routes[host] = entry
 				}
 				continue
 			}
@@ -294,12 +296,42 @@ func (m *Manager) routes(j *journal, candidate bool) (string, error) {
 	for _, k := range keys {
 		entry := routes[k]
 		if entry.unavailable {
-			fmt.Fprintf(&out, "\n%s {\n\trespond \"Service unavailable\" 503\n}\n", k)
+			address := k
+			if entry.noRedirect {
+				// Mirror writeCaddySite: Caddy only skips the automatic redirect
+				// for a site whose address lists both schemes.
+				address = "http://" + k + ", https://" + k
+			}
+			fmt.Fprintf(&out, "\n%s {\n\trespond \"Service unavailable\" 503\n}\n", address)
 			continue
 		}
 		writeCaddySite(&out, k, entry.upstreams, entry.http)
 	}
 	return out.String(), nil
+}
+
+// keepsRedirectOptOut reports whether a service unavailable during replacement
+// serves plain HTTP directly in every release involved, so the 503 site keeps
+// the two-scheme address and plain-HTTP clients are not redirected first. A
+// replacement that changes the flag has no single right answer mid-window,
+// so the address only changes once promotion settles it.
+func keepsRedirectOptOut(slot *serviceState) bool {
+	releases := []*release{slot.Current, slot.Candidate}
+	optedOut := false
+	for _, r := range releases {
+		if r == nil {
+			continue
+		}
+		if r.Config == nil || r.Config.HTTP == nil {
+			return false
+		}
+		if !r.Config.HTTP.HTTPRedirectEnabled() {
+			optedOut = true
+		} else {
+			return false
+		}
+	}
+	return optedOut
 }
 
 // verifyRoutes checks the stable effective routes, not an uncommitted intent.

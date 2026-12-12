@@ -17,6 +17,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/plain")
         self.send_header("Cache-Control", "no-store" if self.path.startswith("/private") else "public, max-age=600")
         self.send_header("X-Origin-ID", identity)
+        self.send_header("X-Origin-Path", self.path)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -72,8 +73,10 @@ def redirect_opt_in_checks(h, hosts):
         require(status == 200 and 'x-origin-id' in headers,
                 f'{scheme}: opted-in service did not answer directly: {(status, headers)}')
         require(body.endswith(b'origin response '), f'{scheme}: body was not the application response')
+        require(headers.get('x-origin-path') == path,
+                f'{scheme}: origin saw {headers.get("x-origin-path")!r} instead of {path!r}')
     # The same ingress protections apply on plain HTTP: the WAF must block there
-    # too (checks() covers the HTTPS side for every service).
+    # too (the HTTPS side is covered for every service by the loop in checks()).
     status, headers = plain_request(h, plain_host, '/attack?q=%27%20OR%20%271%27%3D%271')[:2]
     require(status == 403, f'http: WAF did not block a SQL injection probe: {(status, headers)}')
     # Opting out is per service: the default service still redirects, with a
@@ -137,7 +140,7 @@ def checks(h, state):
     redirect_opt_in_checks(h, hosts)
     for attack in ["1' OR '1'='1", '<script>alert(1)</script>']:
         path = '/attack?q=' + quote(attack, safe='')
-        for service in ('default', 'cacheoff', 'compressionoff'):
+        for service in ('default', 'cacheoff', 'compressionoff', 'plainhttp'):
             response = request(h, hosts[service], path)
             require(response[0] == 403, f'{service}: WAF failed to block {attack!r}: {response[0]}')
         require(request(h, hosts['wafoff'], path)[0] == 200, 'waf:false still blocked origin request')
