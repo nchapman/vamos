@@ -1,18 +1,18 @@
 name: Deploy app
 
 # Reusable deployment workflow for Vamos apps. Callers pin this file by
-# release tag (or commit SHA) and pass their server, SSH target and pinned
-# Vamos version. Bump the `version` input default in the same commit that
-# cuts a release so callers and workflow versions move together.
+# release tag (or commit SHA) and pass their server, SSH target and an
+# explicit pinned `version`; there is no default so callers cannot silently
+# drift. Bump the callers' `version` input in the same change that cuts a
+# release so workflow and client versions move together.
 
 on:
   workflow_call:
     inputs:
       version:
         description: Vamos release to install (pins the client and deploy protocol)
-        required: false
+        required: true
         type: string
-        default: v0.11.0
       server:
         description: Registered server name; must match the installed host identity
         required: true
@@ -59,6 +59,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Vamos CLI
         env:
@@ -66,7 +68,15 @@ jobs:
         run: |
           set -euo pipefail
           version="${VAMOS_VERSION#v}"
-          bundle="vamos_${version}_linux_amd64"
+          case "$(uname -m)" in
+            x86_64) arch=amd64 ;;
+            aarch64 | arm64) arch=arm64 ;;
+            *)
+              echo "::error::Unsupported runner architecture: $(uname -m)"
+              exit 1
+              ;;
+          esac
+          bundle="vamos_${version}_linux_${arch}"
           base="https://github.com/nchapman/vamos/releases/download/v${version}"
           curl_opts=(--connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2)
           curl -fsSL "${curl_opts[@]}" -o "$RUNNER_TEMP/$bundle.tar.gz" "$base/$bundle.tar.gz"
@@ -108,6 +118,12 @@ jobs:
             echo "::error::ssh-port must be numeric"
             exit 1
           fi
+          # Defense in depth: the platform validates server names downstream,
+          # but the config write must not depend on that.
+          if ! [[ "$SERVER" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || [ "${#SERVER}" -gt 63 ]; then
+            echo "::error::server must be a DNS-label-style name matching the installed identity"
+            exit 1
+          fi
           mkdir -p "$HOME/.ssh"
           chmod 700 "$HOME/.ssh"
           umask 077
@@ -130,7 +146,23 @@ jobs:
           if [ -n "$BASE_DOMAIN" ]; then
             args+=(--domain "$BASE_DOMAIN")
           fi
-          vamos "${args[@]}" "$SERVER" "$SERVER"
+          # Verification plus a local registry write; safe to retry. The host
+          # drops connections under rapid bursts, so back off gently.
+          connected=false
+          for attempt in 1 2 3; do
+            if vamos "${args[@]}" "$SERVER" "$SERVER"; then
+              connected=true
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::Connect attempt $attempt failed; retrying in $((attempt * 2))s"
+              sleep $((attempt * 2))
+            fi
+          done
+          if [ "$connected" != true ]; then
+            echo "::error::Server connect failed after 3 attempts"
+            exit 1
+          fi
         shell: bash
 
       - name: Bind existing services
@@ -141,7 +173,19 @@ jobs:
           # Brand-new apps report "app is unmanaged"; the deploy creates them.
           status_json="$RUNNER_TEMP/status.json"
           status_err="$RUNNER_TEMP/status.err"
-          if vamos status --server "$SERVER" -f "$MANIFEST" --json > "$status_json" 2> "$status_err"; then
+          # Read RPCs and local metadata writes; safe to retry.
+          status_ok=false
+          for attempt in 1 2 3; do
+            if vamos status --server "$SERVER" -f "$MANIFEST" --json > "$status_json" 2> "$status_err"; then
+              status_ok=true
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::Status read attempt $attempt failed; retrying in $((attempt * 2))s"
+              sleep $((attempt * 2))
+            fi
+          done
+          if [ "$status_ok" = true ]; then
             # (.services // {}) keeps secret-only status (no services field) valid.
             services=$(jq -r '(.services // {}) | keys[]' "$status_json") || {
               echo "::error::Could not parse app status JSON"
@@ -150,7 +194,23 @@ jobs:
             while IFS= read -r service; do
               [ -n "$service" ] || continue
               echo "Binding existing service: $service"
-              vamos service bind "$service" --server "$SERVER" -f "$MANIFEST"
+              bound=false
+              for attempt in 1 2 3; do
+                if vamos service bind "$service" --server "$SERVER" -f "$MANIFEST"; then
+                  bound=true
+                  break
+                fi
+                if [ "$attempt" -lt 3 ]; then
+                  echo "::warning::Bind attempt $attempt failed for $service; retrying in $((attempt * 2))s"
+                  sleep $((attempt * 2))
+                fi
+              done
+              if [ "$bound" != true ]; then
+                echo "::error::Could not bind service $service after 3 attempts"
+                exit 1
+              fi
+              # Damp the per-service connection burst.
+              sleep 1
             done <<< "$services"
           elif grep -q 'app is unmanaged' "$status_err"; then
             echo "::notice::App is not deployed yet; the deploy will create its services."
@@ -170,5 +230,65 @@ jobs:
       - name: Deployment status
         run: |
           set -euo pipefail
-          vamos status --server "$SERVER" -f "$MANIFEST"
+          # Evidence step: read-only, safe to retry, strictly fatal.
+          ready=false
+          for attempt in 1 2 3; do
+            if vamos status --server "$SERVER" -f "$MANIFEST"; then
+              ready=true
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "::warning::Status read attempt $attempt failed; retrying in $((attempt * 2))s"
+              sleep $((attempt * 2))
+            fi
+          done
+          if [ "$ready" != true ]; then
+            echo "::error::Could not read deployment status after 3 attempts"
+            exit 1
+          fi
+        shell: bash
+
+      - name: Deployment diagnostics
+        # Best-effort evidence for every outcome, including failures. A
+        # host-side failure (including a failed build) leaves an incomplete
+        # operation that makes the next deploy refuse until it is reconciled,
+        # so report the phase, operation ID and exact recovery commands.
+        if: always()
+        run: |
+          set +e
+          if ! command -v vamos >/dev/null 2>&1; then
+            exit 0
+          fi
+          status_json="$RUNNER_TEMP/final-status.json"
+          status_err="$RUNNER_TEMP/final-status.err"
+          if ! vamos status --server "$SERVER" -f "$MANIFEST" --json > "$status_json" 2> "$status_err"; then
+            echo "::notice::Could not read deployment status for diagnostics."
+            cat "$status_err"
+            exit 0
+          fi
+          app=$(jq -r '.app // empty' "$status_json")
+          phase=$(jq -r '.phase // empty' "$status_json")
+          operation=$(jq -r '.operation // empty' "$status_json")
+          last_error=$(jq -r '.last_error // empty' "$status_json")
+          {
+            echo "### Deployment status"
+            echo ""
+            echo "- app: ${app:-unknown}"
+            echo "- phase: ${phase:-unknown}"
+            echo "- operation: ${operation:-unknown}"
+            if [ -n "$last_error" ]; then
+              echo "- last error: $last_error"
+            fi
+            if [ "$phase" != "ready" ] && [ "$phase" != "destroyed" ]; then
+              echo "- incomplete: the next deploy will be refused until this operation is reconciled"
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$phase" != "ready" ] && [ "$phase" != "destroyed" ]; then
+            echo "::error::Deployment is incomplete (phase: ${phase:-unknown})."
+            if [ -n "$operation" ] && [ -n "$app" ]; then
+              echo "::error::Inspect with: vamos status --server $SERVER --app $app"
+              echo "::error::Resume with: vamos resume --server $SERVER --app $app $operation"
+              echo "::error::Or supersede with: vamos deploy --server $SERVER -f $MANIFEST --supersede $operation"
+            fi
+          fi
         shell: bash
