@@ -68,8 +68,9 @@ jobs:
           version="${VAMOS_VERSION#v}"
           bundle="vamos_${version}_linux_amd64"
           base="https://github.com/nchapman/vamos/releases/download/v${version}"
-          curl -fsSL -o "$RUNNER_TEMP/$bundle.tar.gz" "$base/$bundle.tar.gz"
-          curl -fsSL -o "$RUNNER_TEMP/SHA256SUMS" "$base/SHA256SUMS"
+          curl_opts=(--connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2)
+          curl -fsSL "${curl_opts[@]}" -o "$RUNNER_TEMP/$bundle.tar.gz" "$base/$bundle.tar.gz"
+          curl -fsSL "${curl_opts[@]}" -o "$RUNNER_TEMP/SHA256SUMS" "$base/SHA256SUMS"
           expected=$(awk -v f="$bundle.tar.gz" '$2 == f { print $1; exit }' "$RUNNER_TEMP/SHA256SUMS")
           if [ -z "$expected" ]; then
             echo "::error::No published checksum for $bundle.tar.gz"
@@ -91,10 +92,20 @@ jobs:
         env:
           VAMOS_SSH_KEY: ${{ secrets.VAMOS_SSH_KEY }}
           VAMOS_KNOWN_HOSTS: ${{ secrets.VAMOS_KNOWN_HOSTS }}
+          SSH_HOST: ${{ inputs.ssh-host }}
+          SSH_PORT: ${{ inputs.ssh-port }}
         run: |
           set -euo pipefail
           if [ -z "$VAMOS_SSH_KEY" ] || [ -z "$VAMOS_KNOWN_HOSTS" ]; then
             echo "::error::VAMOS_SSH_KEY and VAMOS_KNOWN_HOSTS repository secrets are required"
+            exit 1
+          fi
+          if [ -z "$SSH_HOST" ] || [[ "$SSH_HOST" =~ [[:space:]] ]]; then
+            echo "::error::ssh-host must be a nonempty hostname or address without whitespace"
+            exit 1
+          fi
+          if ! [[ "$SSH_PORT" =~ ^[0-9]+$ ]]; then
+            echo "::error::ssh-port must be numeric"
             exit 1
           fi
           mkdir -p "$HOME/.ssh"
@@ -104,8 +115,8 @@ jobs:
           printf '%s\n' "$VAMOS_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
           {
             echo "Host $SERVER"
-            echo "  HostName ${{ inputs.ssh-host }}"
-            echo "  Port ${{ inputs.ssh-port }}"
+            echo "  HostName $SSH_HOST"
+            echo "  Port $SSH_PORT"
             echo "  User vamos"
             echo "  IdentityFile ~/.ssh/vamos_ci"
             echo "  IdentitiesOnly yes"
@@ -131,11 +142,16 @@ jobs:
           status_json="$RUNNER_TEMP/status.json"
           status_err="$RUNNER_TEMP/status.err"
           if vamos status --server "$SERVER" -f "$MANIFEST" --json > "$status_json" 2> "$status_err"; then
+            # (.services // {}) keeps secret-only status (no services field) valid.
+            services=$(jq -r '(.services // {}) | keys[]' "$status_json") || {
+              echo "::error::Could not parse app status JSON"
+              exit 1
+            }
             while IFS= read -r service; do
               [ -n "$service" ] || continue
               echo "Binding existing service: $service"
               vamos service bind "$service" --server "$SERVER" -f "$MANIFEST"
-            done < <(jq -r '.services | keys[]' "$status_json")
+            done <<< "$services"
           elif grep -q 'app is unmanaged' "$status_err"; then
             echo "::notice::App is not deployed yet; the deploy will create its services."
           else
@@ -153,6 +169,6 @@ jobs:
 
       - name: Deployment status
         run: |
-          set -uo pipefail
+          set -euo pipefail
           vamos status --server "$SERVER" -f "$MANIFEST"
         shell: bash
