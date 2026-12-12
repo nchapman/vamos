@@ -79,11 +79,24 @@ func writeRateRules(out *strings.Builder, host string, rules []config.RateRule) 
 		}
 		match := rule.MatchPath()
 		window, _ := time.ParseDuration(*rule.Window) // validated before rendering
+		prefix := 0
+		if rule.IPv6Prefix != nil {
+			prefix = *rule.IPv6Prefix
+		}
 		// Caddy shares zone state across reloads by name. Changing the policy
 		// creates a new zone instead of mutating the old config's live buckets.
+		// Only a grouping prefix changes the policy: rules without one, which is
+		// how every journal written before the option looks, keep their names.
 		zone := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%d\x00%d", host, match, *rule.Requests, window))
+		if prefix > 0 {
+			zone = sha256.Sum256(fmt.Appendf(nil, "%s\x00%d", zone[:], prefix))
+		}
 		fmt.Fprintf(out, "\t\tzone vamos_%x {\n\t\t\tmatch {\n\t\t\t\tpath %s\n\t\t\t}\n", zone[:16], match)
-		fmt.Fprintf(out, "\t\t\tkey {http.request.remote.host}\n\t\t\tevents %d\n\t\t\twindow %s\n\t\t}\n", *rule.Requests, window)
+		fmt.Fprintf(out, "\t\t\tkey {http.request.remote.host}\n")
+		if prefix > 0 {
+			fmt.Fprintf(out, "\t\t\tipv6_prefix %d\n", prefix)
+		}
+		fmt.Fprintf(out, "\t\t\tevents %d\n\t\t\twindow %s\n\t\t}\n", *rule.Requests, window)
 	}
 	out.WriteString("\t}\n")
 }

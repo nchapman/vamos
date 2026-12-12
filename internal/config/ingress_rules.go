@@ -15,12 +15,17 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+// DefaultRateLimitIPv6Prefix groups IPv6 clients by /64, the standard
+// allocation, so that rotating addresses within it cannot mint fresh buckets.
+const DefaultRateLimitIPv6Prefix = 64
+
 // RateRule blocks or enforces a sliding per-client limit on a path.
 type RateRule struct {
-	Path     string  `yaml:"path"`
-	Requests *int    `yaml:"requests,omitempty" json:",omitempty"`
-	Window   *string `yaml:"window,omitempty" json:",omitempty"`
-	Block    bool    `yaml:"block,omitempty" json:",omitempty"`
+	Path       string  `yaml:"path"`
+	Requests   *int    `yaml:"requests,omitempty" json:",omitempty"`
+	Window     *string `yaml:"window,omitempty" json:",omitempty"`
+	Block      bool    `yaml:"block,omitempty" json:",omitempty"`
+	IPv6Prefix *int    `yaml:"ipv6_prefix,omitempty" json:",omitempty"` // 0 limits each address separately
 }
 
 // MatchPath gives the canonical Caddy path matcher.
@@ -32,7 +37,7 @@ func (r *RateRule) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind != yaml.MappingNode {
 		return fmt.Errorf("line %d: rate_limit rule must be a mapping", value.Line)
 	}
-	if err := checkMappingKeys(value, "config.RateRule", "path", "requests", "window", "block"); err != nil {
+	if err := checkMappingKeys(value, "config.RateRule", "path", "requests", "window", "block", "ipv6_prefix"); err != nil {
 		return err
 	}
 	type rule RateRule
@@ -73,6 +78,28 @@ func (h HTTP) RedirectsBySpecificity() []Redirect {
 	return rules
 }
 
+// ApplyIngressDefaults records platform defaults on the deploy that first
+// carries them. The host applies it to a request when executing it, never while
+// decoding or revalidating stored state: a journal written before a default
+// existed must keep rendering exactly as it did until the app is next deployed.
+// It is idempotent and never overrides a value the manifest sets.
+func (a *App) ApplyIngressDefaults() {
+	for name, s := range a.Services {
+		if s.HTTP == nil || len(s.HTTP.RateLimit) == 0 {
+			continue
+		}
+		h := *s.HTTP
+		h.RateLimit = slices.Clone(s.HTTP.RateLimit)
+		for i, r := range h.RateLimit {
+			if !r.Block && r.IPv6Prefix == nil {
+				h.RateLimit[i].IPv6Prefix = new(DefaultRateLimitIPv6Prefix)
+			}
+		}
+		s.HTTP = &h
+		a.Services[name] = s
+	}
+}
+
 const (
 	maxRateRules      = 16
 	maxRedirects      = 32
@@ -98,10 +125,13 @@ func (h HTTP) validateIngressRules() error {
 		}
 		seen[p] = true
 		if r.Block {
-			if r.Requests != nil || r.Window != nil {
-				return fmt.Errorf("rate_limit[%d].block cannot be combined with requests or window", i)
+			if r.Requests != nil || r.Window != nil || r.IPv6Prefix != nil {
+				return fmt.Errorf("rate_limit[%d].block cannot be combined with requests, window or ipv6_prefix", i)
 			}
 			continue
+		}
+		if r.IPv6Prefix != nil && (*r.IPv6Prefix < 0 || *r.IPv6Prefix > 128) {
+			return fmt.Errorf("rate_limit[%d].ipv6_prefix must be between 0 and 128", i)
 		}
 		if r.Requests == nil || *r.Requests < 1 || *r.Requests > maxRateRequests {
 			return fmt.Errorf("rate_limit[%d].requests must be between 1 and %d", i, maxRateRequests)

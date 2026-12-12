@@ -1,6 +1,8 @@
 """Real production-image HTTP middleware acceptance in a runner-owned guest."""
+import ipaddress
 import json
 import secrets
+import time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -18,6 +20,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store" if self.path.startswith("/private") else "public, max-age=600")
         self.send_header("X-Origin-ID", identity)
         self.send_header("X-Origin-Path", self.path)
+        self.send_header("X-Origin-Client", self.headers.get("X-Forwarded-For", ""))
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -30,10 +33,10 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def request(h, host, path, gzip=False, *, retry=True, forwarded_for=None):
+def request(h, host, path, gzip=False, *, retry=True, forwarded_for=None, address='127.0.0.1'):
     args = ['curl', '--silent', '--show-error', '--max-time', '30',
             '--noproxy', '*', '--cacert', str(CA), '--resolve',
-            f'{host}:443:127.0.0.1', '--dump-header', '-',
+            f'{host}:443:{address}', '--dump-header', '-',
             '--header', 'Accept-Encoding: ' + ('gzip' if gzip else 'identity')]
     if retry:
         args += ['--retry', '8', '--retry-connrefused', '--retry-delay', '1', '--retry-max-time', '30']
@@ -121,6 +124,52 @@ def ingress_rule_checks(h, host):
             f'prefix redirect copied path or query or used the wrong status: {prefix[:2]}')
 
 
+def ipv6_network(h):
+    """The device and /64 of the guest's first global IPv6 address.
+
+    The address is assigned again some time after a restart, so look for it
+    for up to a minute before giving up."""
+    for attempt in range(30):
+        out = h.command(['ip', '-6', '-o', 'addr', 'show', 'scope', 'global'], user='root').stdout.decode()
+        for line in out.splitlines():
+            fields = line.split()
+            if len(fields) > 3 and fields[2] == 'inet6':
+                # The /64 containing the address, whatever the interface's prefix length.
+                return fields[1], ipaddress.IPv6Network(fields[3].split('/')[0] + '/64', strict=False)
+        if attempt < 29:
+            time.sleep(2)
+    raise AssertionError('guest has no global IPv6 address to rotate addresses within')
+
+
+def ipv6_prefix_checks(h, host):
+    # A client that rotates source addresses inside its /64 must not get a
+    # fresh budget each time: the second address shares the first one's bucket.
+    dev, net = ipv6_network(h)
+    addresses = [str(net.network_address + i) for i in (0x10, 0x11)]
+    added = []
+    try:
+        for address in addresses:
+            h.command(['ip', '-6', 'addr', 'add', f'{address}/128', 'dev', dev], user='root')
+            added.append(address)
+        path = '/private/ipv6-' + secrets.token_hex(8)
+
+        def fetch(address):
+            return request(h, host, path, retry=False, address=f'[{address}]')
+
+        first, second, rotated = fetch(addresses[0]), fetch(addresses[0]), fetch(addresses[1])
+        require(first[0] == 200 and second[0] == 200,
+                f'fresh IPv6 budget was not available: {first[:2]} {second[:2]}')
+        # Caddy must see the rotated address as the client, or the limit below
+        # would say nothing about grouping.
+        require(first[1].get('x-origin-client') == addresses[0],
+                f'Caddy saw client {first[1].get("x-origin-client")!r} instead of {addresses[0]}')
+        require(rotated[0] == 429,
+                f'rotating IPv6 addresses inside a /64 bypassed the rate limit: {rotated[:2]}')
+    finally:
+        for address in added:
+            h.command(['ip', '-6', 'addr', 'del', f'{address}/128', 'dev', dev], user='root')
+
+
 def whole_site_budget_checks(h, hosts):
     # Probe distinct uncached paths from the same connection IP. Exhausting
     # the primary hostname must not spend any of its alias's budget.
@@ -194,6 +243,7 @@ def prepare(h):
              'init': init_identity()}
     checks(h, state)
     ingress_rule_checks(h, hosts['default'])
+    ipv6_prefix_checks(h, state['budget_hosts'][0])
     whole_site_budget_checks(h, state['budget_hosts'])
     state['persistent_path'] = '/persistent/' + secrets.token_hex(8)
     state['origin_id'] = cache_pair(h, state['hosts']['default'], state['persistent_path'], True)[1]['x-origin-id']
@@ -211,6 +261,7 @@ def verify_restart(h):
     require('hit' in response[1].get('cache-status', '').lower(), 'persisted cache did not report HIT')
     checks(h, state)
     ingress_rule_checks(h, state['hosts']['default'])
+    ipv6_prefix_checks(h, state['budget_hosts'][0])
     whole_site_budget_checks(h, state['budget_hosts'])
     (h.artifacts / 'waf-cache-summary.json').write_text(json.dumps({
         'passed': True,
@@ -223,5 +274,6 @@ def verify_restart(h):
                      'rate limit counts cache hits and ignores spoofed forwarded IP',
                      'redirect precedence and fixed destinations', 'redirects are rate limited',
                      'exact root and prefix limits', 'blocked paths return 403 before redirects',
-                     'whole-site budget spans paths and is independent for each hostname'],
+                     'whole-site budget spans paths and is independent for each hostname',
+                     'IPv6 addresses inside one /64 share a rate-limit bucket'],
     }, indent=2) + '\n')

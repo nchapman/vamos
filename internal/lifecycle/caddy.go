@@ -14,8 +14,8 @@ import (
 
 const (
 	caddyRepo   = "ghcr.io/nchapman/vamos/caddy"
-	CaddyImage  = caddyRepo + ":20261120"
-	caddyDigest = "sha256:b6a94eb93915955ea6df57a16dd69b80274fc21b188713d998261b49e4975eea"
+	CaddyImage  = caddyRepo + ":20261212"
+	caddyDigest = "sha256:1dc836cd2f46dadfa9020b367ad7a88202c2d22d8a52c5832c244d4b6395c061"
 	caddyPinned = caddyRepo + ":2.11.9@" + caddyDigest
 	// caddyImageRef is the form Docker's image inventory and removal accept.
 	caddyImageRef  = caddyRepo + "@" + caddyDigest

@@ -139,6 +139,93 @@ class WAFProbesTests(unittest.TestCase):
         self.assertEqual({h for h, _ in waf_probes}, set(hosts.values()))
 
 
+class IPv6PrefixTests(unittest.TestCase):
+    """Rotating source addresses inside one /64 must not mint fresh buckets."""
+
+    class Host:
+        def __init__(self):
+            self.commands = []
+
+        def command(self, args, **kwargs):
+            self.commands.append(args)
+            line = b'3: orb    inet6 fd07:b51a:cc66:0:24be:a3ff:fec9:5977/64 scope global dynamic\\       valid_lft 8500sec\n'
+            return SimpleNamespace(stdout=line)
+
+    def test_sibling_addresses_share_one_bucket(self):
+        h, seen = self.Host(), []
+
+        def request(h, host, path, retry=False, address=None):
+            seen.append(address)
+            if len(seen) <= 2:
+                return (200, {'x-origin-client': address.strip('[]')}, b'')
+            return (429, {'retry-after': '300'}, b'')
+
+        with patch.object(scenario, 'request', side_effect=request):
+            scenario.ipv6_prefix_checks(h, 'budget.vamos.localhost')
+        # Two requests from one address, then one from a sibling in the /64.
+        self.assertEqual(seen, ['[fd07:b51a:cc66::10]', '[fd07:b51a:cc66::10]', '[fd07:b51a:cc66::11]'])
+        added = [c[4] for c in h.commands if c[:4] == ['ip', '-6', 'addr', 'add']]
+        removed = [c[4] for c in h.commands if c[:4] == ['ip', '-6', 'addr', 'del']]
+        self.assertEqual(added, ['fd07:b51a:cc66::10/128', 'fd07:b51a:cc66::11/128'])
+        self.assertEqual(removed, added)
+
+    def test_failures_still_remove_the_addresses(self):
+        ok = (200, {'x-origin-client': 'fd07:b51a:cc66::10'}, b'')
+        for name, responses, message in [
+            ('sibling address got a fresh budget', [ok, ok, (200, {}, b'')], 'bypassed the rate limit'),
+            ('no fresh budget to test with', [(429, {}, b''), ok, (429, {}, b'')], 'fresh IPv6 budget'),
+            ('Caddy did not see the rotated source address', [(200, {'x-origin-client': '::1'}, b''), ok, (429, {}, b'')],
+             'instead of'),
+        ]:
+            with self.subTest(name=name), patch.object(scenario, 'request', side_effect=responses):
+                h = self.Host()
+                with self.assertRaisesRegex(AssertionError, message):
+                    scenario.ipv6_prefix_checks(h, 'budget.vamos.localhost')
+                self.assertEqual(sum(c[:4] == ['ip', '-6', 'addr', 'add'] for c in h.commands),
+                                 sum(c[:4] == ['ip', '-6', 'addr', 'del'] for c in h.commands))
+
+
+    def test_waits_for_the_address_to_return_after_a_restart(self):
+        polls = []
+
+        def command(args, **kwargs):
+            polls.append(args)
+            # Two empty answers, as right after a restart, then the address.
+            if len(polls) < 3:
+                return SimpleNamespace(stdout=b'')
+            return self.Host().command(args, **kwargs)
+
+        with patch.object(scenario.time, 'sleep') as sleep:
+            dev, net = scenario.ipv6_network(SimpleNamespace(command=command))
+        self.assertEqual((dev, str(net)), ('orb', 'fd07:b51a:cc66::/64'))
+        self.assertEqual((len(polls), sleep.call_count), (3, 2))
+
+        def never(args, **kwargs):
+            return SimpleNamespace(stdout=b'')
+
+        with patch.object(scenario.time, 'sleep') as sleep, self.assertRaisesRegex(AssertionError, 'no global IPv6 address'):
+            scenario.ipv6_network(SimpleNamespace(command=never))
+        self.assertEqual(sleep.call_count, 29)
+
+    def test_partial_setup_is_removed(self):
+        host = self.Host()
+        adds = []
+
+        def command(args, **kwargs):
+            if args[:4] == ['ip', '-6', 'addr', 'add']:
+                adds.append(args[4])
+                if len(adds) == 2:
+                    raise RuntimeError('address already assigned')
+            return self.Host.command(host, args, **kwargs)
+
+        with patch.object(scenario, 'request') as untouched:
+            with self.assertRaisesRegex(RuntimeError, 'already assigned'):
+                scenario.ipv6_prefix_checks(SimpleNamespace(command=command), 'budget.vamos.localhost')
+        untouched.assert_not_called()
+        self.assertEqual([c[4] for c in host.commands if c[:4] == ['ip', '-6', 'addr', 'del']],
+                         ['fd07:b51a:cc66::10/128'])
+
+
 class FakeHost:
     """Stands in for the runner host: checks() only logs and runs read-only
     diagnostics on it."""

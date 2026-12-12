@@ -85,3 +85,84 @@ func TestIngressRulesRejectInvalidInput(t *testing.T) {
 		})
 	}
 }
+
+func TestRateLimitIPv6Prefix(t *testing.T) {
+	// Decodes and round-trips an explicit prefix; 0 means "each address separately".
+	a, err := Decode(strings.NewReader(ingressManifest + `      rate_limit:
+        - path: /login
+          requests: 10
+          window: 1m
+          ipv6_prefix: 64
+        - path: /api/*
+          requests: 120
+          window: 1m
+          ipv6_prefix: 0
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := a.Services["web"].HTTP.RateLimit
+	if *rules[0].IPv6Prefix != 64 || *rules[1].IPv6Prefix != 0 {
+		t.Fatalf("ipv6_prefix did not round-trip: %v %v", rules[0].IPv6Prefix, rules[1].IPv6Prefix)
+	}
+	// A manifest that omits it decodes without a value: the host applies the
+	// platform default when a deploy executes, never while decoding.
+	a, err = Decode(strings.NewReader(ingressManifest + "      rate_limit:\n        - {path: /, requests: 2, window: 1m}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Services["web"].HTTP.RateLimit[0].IPv6Prefix != nil {
+		t.Fatal("decoding must not materialize the ipv6_prefix default")
+	}
+
+	for _, tc := range []struct{ name, yaml, want string }{
+		{"negative ipv6_prefix", `rate_limit: [{path: /, requests: 2, window: 1m, ipv6_prefix: -1}]`, ".ipv6_prefix"},
+		{"oversized ipv6_prefix", `rate_limit: [{path: /, requests: 2, window: 1m, ipv6_prefix: 129}]`, ".ipv6_prefix"},
+		{"block with ipv6_prefix", `rate_limit: [{path: /legacy/*, block: true, ipv6_prefix: 64}]`, "cannot be combined"},
+	} {
+		_, err := Decode(strings.NewReader(ingressManifest + "      " + tc.yaml + "\n"))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: got %v, want error containing %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestApplyIngressDefaults(t *testing.T) {
+	a, err := Decode(strings.NewReader(ingressManifest + `      rate_limit:
+        - path: /login
+          requests: 10
+          window: 1m
+        - path: /api/*
+          requests: 120
+          window: 1m
+          ipv6_prefix: 0
+        - path: /legacy/*
+          block: true
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Applied twice: defaults must be idempotent and must never override a
+	// manifest value, so a re-executed or re-queued deploy is unchanged.
+	a.ApplyIngressDefaults()
+	a.ApplyIngressDefaults()
+	rules := a.Services["web"].HTTP.RateLimit
+	if rules[0].IPv6Prefix == nil || *rules[0].IPv6Prefix != DefaultRateLimitIPv6Prefix || DefaultRateLimitIPv6Prefix != 64 {
+		t.Fatalf("default not applied: %v", rules[0].IPv6Prefix)
+	}
+	if rules[1].IPv6Prefix == nil || *rules[1].IPv6Prefix != 0 {
+		t.Fatalf("explicit opt-out overridden: %v", rules[1].IPv6Prefix)
+	}
+	if rules[2].IPv6Prefix != nil {
+		t.Fatalf("block rule must not take a prefix: %v", rules[2].IPv6Prefix)
+	}
+	// Services without HTTP, and an app with none at all, are left alone.
+	b, err := Decode(strings.NewReader("app: demo\nservices:\n  worker:\n    image: nginx:latest\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.ApplyIngressDefaults()
+	if b.Services["worker"].HTTP != nil {
+		t.Fatal("ApplyIngressDefaults invented an http block")
+	}
+}

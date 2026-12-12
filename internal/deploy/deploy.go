@@ -658,6 +658,12 @@ func (m *Manager) Execute(ctx context.Context, r Request, tar []byte) (resp Resp
 	if err = ValidateRequest(r); err != nil {
 		return
 	}
+	if r.Action == "deploy" {
+		// Record platform defaults with the deploy that first carries them. Only
+		// here, for a fresh request: a journal written before a default existed
+		// must keep rendering as it did until the app is next deployed.
+		r.Config.ApplyIngressDefaults()
+	}
 	mut := r.Mutating()
 	if r.Action == "backup-repository" {
 		if len(tar) > backup.MaxPrivateBytes || (!r.Backup.NeedsCredentials() && len(tar) != 0) {

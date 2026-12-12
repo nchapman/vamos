@@ -1,6 +1,9 @@
 package deploy
 
 import (
+	"encoding/json"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -224,5 +227,138 @@ func TestUnavailableSiteFallsBackToRedirectWithoutPositiveOptOut(t *testing.T) {
 				t.Fatal("opt-out present in every release was not honored")
 			}
 		})
+	}
+}
+
+// Rate limits group IPv6 clients by network prefix so that rotating addresses
+// inside a /64 cannot mint fresh buckets. A rule without a prefix is how every
+// journal written before this feature looks: it must keep rendering exactly as
+// before, zone name included, or the first deploy after upgrading would be
+// refused as Caddyfile drift. An explicit 0 is the same policy and renders the
+// same way; a positive prefix is a new policy and therefore a new zone.
+func TestRateLimitIPv6PrefixRendering(t *testing.T) {
+	m, _ := setup(t)
+	render := func(prefix *int) string {
+		j := routeTestJournal("notes")
+		cfg := *j.ServiceStates["web"].Current.Config
+		h := *cfg.HTTP
+		h.RateLimit = []config.RateRule{{Path: "/login", Requests: new(10), Window: new("1m"), IPv6Prefix: prefix}}
+		cfg.HTTP = &h
+		j.ServiceStates["web"].Current.Config = &cfg
+		j.ServiceStates["web"].Candidate.Config = &cfg
+		routes, err := m.routes(j, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return routes
+	}
+	legacy := render(nil)
+	zone := func(routes string) string {
+		return regexp.MustCompile(`zone (vamos_\w+) \{`).FindStringSubmatch(routes)[1]
+	}
+	if strings.Contains(legacy, "ipv6_prefix") {
+		t.Fatalf("a rule without a prefix must render as before:\n%s", legacy)
+	}
+	if zero := render(new(0)); zero != legacy {
+		t.Fatalf("ipv6_prefix 0 is the per-address policy and must render like a legacy rule")
+	}
+	grouped := render(new(64))
+	want := "\t\t\t\tkey {http.request.remote.host}\n\t\t\t\tipv6_prefix 64\n\t\t\t\tevents 10\n\t\t\t\twindow 1m0s\n"
+	if !strings.Contains(grouped, want) {
+		t.Fatalf("missing ipv6_prefix beside the zone key:\n%s", grouped)
+	}
+	if zone(grouped) == zone(legacy) {
+		t.Fatal("grouping by prefix is a different policy and must use a fresh zone")
+	}
+}
+
+// A deploy records the IPv6 grouping default with the config it persists, so
+// the promoted routes carry it and sending the same prefix-less manifest again
+// is not a change. Executing a fresh request is the only place the default is
+// applied; a journal never gains it by being loaded.
+func TestDeployRecordsRateLimitIPv6PrefixDefault(t *testing.T) {
+	f := newMultiFlow(t)
+	manifest := func() *config.App {
+		a := changedMultiApp("one")
+		s := a.Services["web"]
+		h := *s.HTTP
+		h.RateLimit = []config.RateRule{{Path: "/login", Requests: new(10), Window: new("1m")}}
+		s.HTTP = &h
+		a.Services["web"] = s
+		return a
+	}
+	if _, err := f.deploy(manifest(), strings.Repeat("1", 32)); err != nil {
+		t.Fatal(err)
+	}
+	recorded := func(p *int) bool { return p != nil && *p == config.DefaultRateLimitIPv6Prefix }
+	j := f.load()
+	if !recorded(j.Config.Services["web"].HTTP.RateLimit[0].IPv6Prefix) {
+		t.Fatalf("desired config did not record the default: %v", j.Config.Services["web"].HTTP.RateLimit[0].IPv6Prefix)
+	}
+	for name, s := range j.ServiceStates {
+		if r := s.Current; r != nil && r.Config != nil && r.Config.HTTP != nil && len(r.Config.HTTP.RateLimit) > 0 && !recorded(r.Config.HTTP.RateLimit[0].IPv6Prefix) {
+			t.Fatalf("%s: release config did not record the default", name)
+		}
+	}
+	if !strings.Contains(string(f.live), "ipv6_prefix 64") {
+		t.Fatalf("promoted routes lack ipv6_prefix:\n%s", f.live)
+	}
+	// Loading does not apply it. A journal from before the default existed has
+	// no prefix anywhere; it must load unchanged and render as it always did.
+	legacy := f.load()
+	strip := func(c *config.Service) {
+		if c != nil && c.HTTP != nil {
+			for i := range c.HTTP.RateLimit {
+				c.HTTP.RateLimit[i].IPv6Prefix = nil
+			}
+		}
+	}
+	for name, c := range legacy.Config.Services {
+		strip(&c)
+		legacy.Config.Services[name] = c
+	}
+	for _, s := range legacy.ServiceStates {
+		for _, r := range []*release{s.Previous, s.Current, s.Candidate, s.Retiring} {
+			if r != nil {
+				strip(r.Config)
+			}
+		}
+	}
+	if legacy.Rollback != nil {
+		for _, target := range legacy.Rollback.Targets {
+			strip(target.Config)
+		}
+	}
+	if legacy.Completed != nil {
+		for _, r := range legacy.Completed.Services {
+			strip(r.Config)
+		}
+	}
+	if err := f.m.save(legacy); err != nil {
+		t.Fatal(err)
+	}
+	if loaded := f.load(); loaded.Config.Services["web"].HTTP.RateLimit[0].IPv6Prefix != nil {
+		t.Fatal("loading a journal materialized the default")
+	}
+	old, err := f.m.routes(f.load(), false)
+	if err != nil || strings.Contains(old, "ipv6_prefix") {
+		t.Fatalf("legacy journal renders with a prefix (err %v):\n%s", err, old)
+	}
+	// A host upgraded from the previous release: disk and live still hold the
+	// rendering that release left for this journal.
+	if err := os.WriteFile(f.m.path("/etc/caddy/Caddyfile"), []byte(old), 0644); err != nil {
+		t.Fatal(err)
+	}
+	f.live, _ = json.Marshal(map[string]string{"text": old})
+	// The same manifest again, still without a prefix: the deploy records the
+	// grouping default and promotes over the legacy rendering without drift.
+	if _, err := f.deploy(manifest(), strings.Repeat("2", 32)); err != nil {
+		t.Fatal(err)
+	}
+	if j = f.load(); !recorded(j.Config.Services["web"].HTTP.RateLimit[0].IPv6Prefix) {
+		t.Fatal("deploy over a legacy journal lost the default")
+	}
+	if !strings.Contains(string(f.live), "ipv6_prefix 64") {
+		t.Fatalf("promoted routes lack ipv6_prefix:\n%s", f.live)
 	}
 }

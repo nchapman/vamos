@@ -100,12 +100,16 @@ and `/api/*` matches `/api/` and its descendants, but not `/api`. Caddy
 normalizes request paths and matches case-insensitively; the query string does
 not affect matching. Use unescaped paths in rules, without regex or placeholders.
 
-- **Rate limits** are per connection IP, per hostname, shared across all service
+- **Rate limits** are per client, per hostname, shared across all service
   replicas. A request must pass every matching rule. Each rule has a sliding `window` from `1s` to `1h` and allows
   `1` to `1000` requests; a service can have up to 16 rules. Cache hits and
   redirects count, and a blocked request gets `429` with `Retry-After`. Behind
   a CDN or another proxy, the limit applies to that proxy's IP, not to IPs in
-  forwarded request headers. Use `block: true` instead of `requests` and
+  forwarded request headers. IPv6 clients are counted per `/64` network, the
+  standard allocation, so that rotating addresses inside one does not reset the
+  limit; set `ipv6_prefix` to another prefix length, or to `0` to count each
+  address separately. Apps deployed before this grouping existed pick it up on
+  their next deploy. Use `block: true` instead of `requests` and
   `window` to return `403` before checking rate limits or redirects.
 - **Redirects** go to a fixed same-site path or absolute HTTPS URL. The most
   specific rule wins, regardless of list order. The original query string and

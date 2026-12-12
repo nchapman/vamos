@@ -19,6 +19,8 @@ The suite checks:
   spoofed forwarding headers do not bypass the limit.
 - A `/*` rule shares one budget across different paths, while the service's
   primary hostname and alias each get their own budget.
+- Two addresses inside one IPv6 `/64` share a single budget: rotating to a
+  sibling address is limited as soon as the first has spent it.
 - Blocks take precedence over redirects; more specific redirects win and do
   not copy the original path suffix or query string.
 - `redirect_https: false` serves the application directly on plain HTTP with the
